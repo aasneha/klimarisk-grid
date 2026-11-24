@@ -7,15 +7,15 @@ import math
 import re
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 
-COUNTY = "55" # Troms 
+COUNTY = "55" # Troms, default county; override with --county
 MAIN_ROAD_CATEGORIES = {"E", "R", "F"} # Road categories that define the entry points
 DETOUR_NETWORK = {"E", "R", "F", "K"} # Road categories in the detour network
 SEARCH_LIMIT_KM = 500.0
 WIGGLE_MAX_M = 1000.0 # max length of a piece that wiggles out and back into the cell
-AGGREGATION = "shortest" # "shortest" or "longest" detour when a cell has several road pairs
+AGGREGATION = "shortest" # "shortest" or "longest" detour when a cell has several road pairs 
 PORT_M = 1000.0
 
 CELL_M = 1000.0         
@@ -112,7 +112,7 @@ class Graph:
         self.edge_ferry = []     
         self.edge_main_road = []      
         self.edge_endpoints = [] 
-        self.edge_geometry = None   
+        self.counties = set()    # counties present in the road network
 
     def node(self, p):
         k = (p[0], p[1])  # exact coordinates; NVDB endpoints and grid cut points coincide exactly
@@ -124,10 +124,8 @@ class Graph:
             self.adjacent.append([])
         return i
 
-    def add_edge(self, a, b, weight, ferry, main=False, geom=None):
+    def add_edge(self, a, b, weight, ferry, main=False):
         e = len(self.edge_ferry)
-        if self.edge_geometry is not None:
-            self.edge_geometry.append(geom)
         self.edge_ferry.append(ferry)
         self.edge_main_road.append(main and not ferry)
         self.edge_endpoints.append((a, b))
@@ -135,9 +133,9 @@ class Graph:
         self.adjacent[b].append((a, weight, e))
         return e
 
-    def find_shortest_path(self, s, t, blocked=frozenset(), limit=math.inf, with_path=False): # Shortest path from s to t, avoiding blocked edges (bidirectional Dijkstra)
+    def find_shortest_path(self, s, t, blocked=frozenset(), limit=math.inf): # Shortest path from s to t, avoiding blocked edges (bidirectional Dijkstra)
         if s == t:
-            return (0.0, False, []) if with_path else (0.0, False)
+            return 0.0, False
         dist = ({s: 0.0}, {t: 0.0})
         prev = ({s: None}, {t: None})      
         done = (set(), set())
@@ -165,17 +163,16 @@ class Graph:
                     meet = v
 
         if best >= limit or meet is None:
-            return (math.inf, False, []) if with_path else (math.inf, False)
+            return math.inf, False
 
-        # Follow the path back from the meeting point (also checks for ferry use)
-        ferry, path = False, []
+        # Follow the path back from the meeting point to check for ferry use
+        ferry = False
         for r in (0, 1):
             n = meet
             while prev[r].get(n):
                 n, e = prev[r][n]
                 ferry = ferry or self.edge_ferry[e]
-                path.append(e)
-        return (best, ferry, path) if with_path else (best, ferry)
+        return best, ferry
 
 
 def read_grid(county):
@@ -199,13 +196,11 @@ def read_grid(county):
     return cells
 
 
-def build_graph(store_geometry=False):
+def build_graph():
     if not ROAD_NETWORK_CSV.exists():
         sys.exit(f"Cannot find {ROAD_NETWORK_CSV}. Run 01_fetch_road_network.py first.")
 
     graf = Graph()
-    if store_geometry:
-        graf.edge_geometry = []
     pieces_in_cell = defaultdict(list)        
     categories = defaultdict(int)
     n_seg = 0
@@ -219,6 +214,8 @@ def build_graph(store_geometry=False):
                 continue
             n_seg += 1
             categories[cat] += 1
+            if (row.get("fylke") or "").isdigit():
+                graf.counties.add(int(row["fylke"]))
             is_main = cat in MAIN_ROAD_CATEGORIES
             is_ferry = (row.get("typeVeg") or "").lower().startswith("bilferje")
             for line in read_wkt(row["wkt"]):
@@ -226,8 +223,7 @@ def build_graph(store_geometry=False):
                     a, b = graf.node(pts[0]), graf.node(pts[-1])
                     if a == b:
                         continue
-                    e = graf.add_edge(a, b, length(pts), is_ferry, is_main,
-                                   pts if store_geometry else None)
+                    e = graf.add_edge(a, b, length(pts), is_ferry, is_main)
                     if is_ferry:
                         continue
                     pieces_in_cell[(ix, iy)].append(e)
@@ -247,11 +243,11 @@ def find_entry_points(graf, cell, edges):
 
 # Computation
 
-def find_reachable_road_network(graf, start, blocked, max_m): # Find the road network reachable from start without blocked edges, up to max_m in total.
+def find_reachable_road_network(graf, start, blocked, max_m): # Breadth-first search: find the road network reachable from start without blocked edges, up to max_m in total.
     nodes, edges = {start}, set()
-    stack, total = [start], 0.0
-    while stack:
-        u = stack.pop()
+    queue, total = deque([start]), 0.0
+    while queue:
+        u = queue.popleft()
         for v, w, e in graf.adjacent[u]:
             if e in blocked or e in edges:
                 continue
@@ -261,7 +257,7 @@ def find_reachable_road_network(graf, start, blocked, max_m): # Find the road ne
                 return nodes, edges, False
             if v not in nodes:
                 nodes.add(v)
-                stack.append(v)
+                queue.append(v)
     return nodes, edges, True
 
 
@@ -304,16 +300,13 @@ def analyse_cell(graf, edges, points): # Close one cell and compute the extra dr
     if len(points) == 0:
         res["status"] = "ingen_hovedveg"
         return res
-    if len(points) == 1:
-        res["status"] = "hovedveg_ender_i_ruta"
-        return res
 
     blocked = set(edges)
     points, n_wiggle = remove_wiggles(graf, points, blocked)
     res["antall_slyngpunkt"] = n_wiggle
     res["antall_inngangspunkt"] = len(points)
     if len(points) < 2:
-        res["status"] = "hovedveg_ender_i_ruta"
+        res["status"] = "ingen_omkjoring"  # main road ends in the cell -> treated as no detour
         return res
     blocked = frozenset(blocked)
     limit_m = SEARCH_LIMIT_KM * 1000
@@ -344,7 +337,7 @@ def analyse_cell(graf, edges, points): # Close one cell and compute the extra dr
             if not math.isinf(d1) and d1 <= d0 + 0.5:
                 continue  
             all_pairs.append((port_root(i) != port_root(j),
-                              (d1 - d0 if not math.isinf(d1) else math.inf, d0, ferry, (s, t))))
+                              (d1 - d0 if not math.isinf(d1) else math.inf, d0, ferry)))
 
     between = [p for different, p in all_pairs if different]
     pairs = between if between else [p for _, p in all_pairs]
@@ -379,20 +372,7 @@ def analyse_cell(graf, edges, points): # Close one cell and compute the extra dr
         res["ekstra_valgt_m"] = round(chosen[0], 1)
         res["normal_m"] = round(chosen[1], 1)
         res["omkjoring_via_ferje"] = chosen[2]
-        res["_pair"] = chosen[3]        # internal: chosen pair (used for display)
-    res["_blocked"] = blocked           # internal: closed edges
     return res
-
-
-def detour_route(graf, pieces_in_cell, cell): # Compute the detour for one cell and return its edges, for display in ArcGIS.
-    edges = pieces_in_cell.get(cell, [])
-    res = analyse_cell(graf, edges, find_entry_points(graf, cell, edges))
-    out = {"res": res, "detour": [], "normal": []}
-    if "_pair" in res:
-        s, t = res["_pair"]
-        _, _, out["detour"] = graf.find_shortest_path(s, t, res["_blocked"], with_path=True)
-        _, _, out["normal"] = graf.find_shortest_path(s, t, with_path=True)
-    return out
 
 
 def write_esri_json(results, cells, keys, county): # Write the cell results as Esri JSON polygons for ArcGIS Pro (JSON To Features)
@@ -448,13 +428,20 @@ def main():
     p = argparse.ArgumentParser(description="Compute the detour indicator per grid cell.")
     p.add_argument("--county", default=COUNTY)
     args = p.parse_args()
+    args.county = f"{int(args.county):02d}"  
     print(f"Detour network: {', '.join(sorted(DETOUR_NETWORK))}   "
           f"Entry points: {', '.join(sorted(MAIN_ROAD_CATEGORIES))}")
 
     t0 = time.time()
     cells = read_grid(args.county)
     print(f"Grid: {len(cells)} cells in county {args.county}")
+    if not cells:
+        sys.exit(f"No grid cells found for county {args.county}.")
     graf, pieces_in_cell = build_graph()
+    if int(args.county) not in graf.counties:
+        sys.exit(f"The road network in {ROAD_NETWORK_CSV.name} does not contain county {args.county} "
+                 f"(found: {sorted(graf.counties)}). Run 01_fetch_road_network.py --counties {int(args.county)} first.")
+    print(f"Road network contains counties: {', '.join(str(c) for c in sorted(graf.counties))}")
 
     keys = sorted(cells, key=lambda k: cells[k]["ssbid"])
 

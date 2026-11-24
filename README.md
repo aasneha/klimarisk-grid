@@ -127,4 +127,21 @@ python scripts/prepare_data.py
 
 The preprocessing script prepares the files used by the dashboard frontend. It processes the source Excel data into multiple JSON data files, cleans the GeoJSON geometry data, and prepares the data model used by the application.
 
+---
 
+## Detour analysis (`scripts/detours`)
+
+> **Only applies to `scripts/detours`.** Added in this fork as part of a project thesis (TBA4560, NTNU); not part of the original dashboard.
+
+Computes a detour indicator (extra driving distance when all roads in a grid cell are closed) and adds it to the vulnerability and climate risk index. Requires Python 3.10+ and internet access to NVDB.
+
+Run from the project root (county number, default `55` = Troms):
+
+```bash
+python scripts/detours/01_fetch_road_network.py --counties 55   # download road network from NVDB
+python scripts/detours/02_compute_detours.py --county 55        # compute detours per grid cell
+python scripts/detours/03_update_vulnerability_and_climate_index.py --county 55   # new vulnerability and risk
+python scripts/detours/04_graph_plot.py                         # optional: plot the graph
+```
+
+Results are written to `scripts/detours/data/` (not in the repository) and `scripts/source_data_new.xlsx`. The original data in `source_data_original.xlsx` is not changed.
