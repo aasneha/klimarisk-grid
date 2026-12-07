@@ -19,9 +19,8 @@ ap.add_argument("--show", action="store_true", help="open interactive window, pr
 args = ap.parse_args()
 
 def save(fig, name):
-    for ext in ("pdf", "png"):
-        fig.savefig(DIR / "data" / f"{name}.{ext}", dpi=600, bbox_inches="tight")
-    print(f"Saved data/{name}.pdf/.png")
+    fig.savefig(DIR / "data" / f"{name}.pdf", dpi=600, bbox_inches="tight")
+    print(f"Saved data/{name}.pdf")
 
 graf, _ = detours.build_graph()
 xy = graf.coords
